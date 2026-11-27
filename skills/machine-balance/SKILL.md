@@ -13,11 +13,14 @@ cores × idle CPU × free memory, the same rule as T3 Code's load balancing.
 Put the new thread on the least-busy machine that has this project:
 
 ```sh
-bb thread spawn --machine "$(bb balance pick --project "$BB_PROJECT_ID")" --prompt-file - ...
+machine=$(bb balance pick --project "$BB_PROJECT_ID") || machine=""
+bb thread spawn --parent-self --project "$BB_PROJECT_ID" \
+  ${machine:+--machine "$machine"} --prompt-file - ...
 ```
 
 `bb balance pick` prints one host id. It exits non-zero with the reason when
-no machine qualifies; then drop `--machine` and let bb use its default.
+no machine qualifies; the snippet then spawns without `--machine`, which runs
+the thread on the local machine.
 
 ## Commands
 

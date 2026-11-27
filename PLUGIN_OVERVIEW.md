@@ -19,7 +19,7 @@ available memory, cached for five seconds. A machine scores preference weight ×
 cores × idle CPU × free memory. It is skipped when it is offline, lacks a
 source for the project, is set to Manual only, does not answer within three
 seconds, has CPU at 95% or more, or has 5% or less memory free. When no
-machine qualifies, the new thread starts on bb's default machine.
+machine qualifies, the command names the reasons and you choose the machine.
 
 Preferences are stored in this plugin's storage on the bb server. Nothing
 leaves your machines.

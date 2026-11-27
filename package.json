@@ -11,7 +11,7 @@
     "name": "Machine Balance",
     "description": "Starts new threads on the least-loaded connected machine, using T3 Code's load-balancing rule.",
     "branding": {
-      "icon": "Gauge"
+      "icon": "ChartColumn"
     },
     "server": "./server.ts",
     "host": "./host.ts",

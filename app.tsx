@@ -54,7 +54,7 @@ function NewThreadLauncher() {
         const result = await rpc.call("evaluate", { projectId });
         if (result.chosenHostId === null) {
           toast("No machine qualifies for balancing", {
-            description: `${skipSummary(result)}. Starting on the default machine.`,
+            description: `${skipSummary(result)}. Choose a machine yourself.`,
           });
           compose();
         } else {
@@ -183,7 +183,7 @@ function BalanceSettings() {
         {result === null
           ? "Checking machines…"
           : chosen === undefined
-            ? "No machine qualifies right now; new threads start on the default machine."
+            ? "No machine qualifies right now; choose a machine yourself."
             : `A new thread would start on ${chosen.name}.`}{" "}
         In a project, machines without a source for it are skipped.
       </p>

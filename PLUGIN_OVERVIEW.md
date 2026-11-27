@@ -1,21 +1,25 @@
-Keep a todo list beside the work it belongs to, in the sidebar and in
-your agent threads.
+New threads go to the machine with the most free CPU and memory, the same rule
+T3 Code uses to balance threads across machines.
 
 ## What you get
 
-- An **Example todos** page in the left sidebar that adds, completes, and
-  removes todos.
-- A `bb machine-balance` command that does the same from a terminal.
-- Live updates, so a change made in one place reaches every open page at once.
+- A command, **Machine Balance: new thread on least-busy machine**
+  (Mod+Shift+B), that opens the new-thread screen on the best machine for the
+  current project.
+- A **Machines** section in this plugin's settings with each machine's live
+  load, its score, the machine chosen right now, and a preference: Prefer,
+  Normal, Less often, or Manual only.
+- A `bb balance` command, so agents can spawn child threads on the least-busy
+  machine with `bb thread spawn --machine "$(bb balance pick --project "$BB_PROJECT_ID")"`.
 
 ## How it works
 
-The todos live in this plugin's own storage on the BB server, one list per
-installation. Nothing leaves the machine, and the plugin needs no account, API
-key, or external service.
+Each connected machine samples its own CPU (two readings 200 ms apart) and
+available memory, cached for five seconds. A machine scores preference weight ×
+cores × idle CPU × free memory. It is skipped when it is offline, lacks a
+source for the project, is set to Manual only, does not answer within three
+seconds, has CPU at 95% or more, or has 5% or less memory free. When no
+machine qualifies, the new thread starts on bb's default machine.
 
-## For agents
-
-The bundled skill tells an agent to read the list with `bb machine-balance list`, add
-one todo at a time with `bb machine-balance add`, and close finished work with
-`bb machine-balance done`.
+Preferences are stored in this plugin's storage on the bb server. Nothing
+leaves your machines.

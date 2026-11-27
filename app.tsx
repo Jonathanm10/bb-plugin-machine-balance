@@ -161,7 +161,7 @@ function BalanceSettings() {
   // preference change cannot restore the old preference and winner.
   const refresh = useCallback(() => {
     const request = ++latestRequest.current;
-    rpc.call("evaluate", { projectId: null }).then(
+    return rpc.call("evaluate", { projectId: null }).then(
       (next) => {
         if (request !== latestRequest.current) return;
         setResult(next);
@@ -173,10 +173,21 @@ function BalanceSettings() {
     );
   }, [rpc]);
 
+  // The next poll starts only after the current one settles, so a slow probe
+  // is never superseded by the poll that follows it.
   useEffect(() => {
-    refresh();
-    const timer = window.setInterval(refresh, REFRESH_MS);
-    return () => window.clearInterval(timer);
+    let timer: number | undefined;
+    let stopped = false;
+    const poll = () => {
+      void refresh().finally(() => {
+        if (!stopped) timer = window.setTimeout(poll, REFRESH_MS);
+      });
+    };
+    poll();
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
   }, [refresh]);
   useRealtime(CHANGED, refresh);
 

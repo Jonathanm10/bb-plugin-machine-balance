@@ -15,7 +15,7 @@ Put the new thread on the least-busy machine that has this project:
 ```sh
 machine=$(bb balance pick --project "$BB_PROJECT_ID") || machine=""
 bb thread spawn --parent-self --project "$BB_PROJECT_ID" \
-  ${machine:+--machine "$machine"} --prompt-file - ...
+  ${machine:+--machine="$machine"} --prompt-file - ...
 ```
 
 `bb balance pick` prints one host id. It exits non-zero with the reason when

@@ -222,7 +222,7 @@ export default function plugin(bb: BbPluginApi) {
     const chosen = evaluations.find((evaluation) => evaluation.hostId === chosenHostId);
     const footer =
       chosen === undefined
-        ? "No machine qualifies; a new thread starts on bb's default machine."
+        ? "No machine qualifies; choose one yourself with --machine."
         : `* chosen: ${chosen.name} (${chosen.hostId})`;
     return [line(header), ...rows.map(line), "", footer].join("\n");
   }

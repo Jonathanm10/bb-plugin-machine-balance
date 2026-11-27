@@ -28,7 +28,6 @@
     "contract.ts",
     "components",
     "lib",
-    "hooks",
     "test"
   ]
 }

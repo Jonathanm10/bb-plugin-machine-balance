@@ -29,14 +29,16 @@ export const PREFERENCE_LABEL: Record<Preference, string> = {
   "manual-only": "Manual only",
 };
 
-export type SkipReason =
-  | "offline"
-  | "no-project-source"
-  | "manual-only"
-  | "probe-failed"
-  | "stale"
-  | "cpu-full"
-  | "memory-full";
+export const SKIP_REASONS = [
+  "offline",
+  "no-project-source",
+  "manual-only",
+  "probe-failed",
+  "stale",
+  "cpu-full",
+  "memory-full",
+] as const;
+export type SkipReason = (typeof SKIP_REASONS)[number];
 
 export const SKIP_LABEL: Record<SkipReason, string> = {
   offline: "offline",

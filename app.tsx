@@ -2,7 +2,13 @@
 // least-busy machine, and a settings section with each machine's preference.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { definePluginApp, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import {
+  definePluginApp,
+  useBbNavigate,
+  useComposers,
+  useRealtime,
+  useRpc,
+} from "@get-bb/plugin-sdk/app";
 import {
   PREFERENCES,
   PREFERENCE_LABEL,
@@ -42,12 +48,20 @@ function NewThreadLauncher() {
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
   const running = useRef(false);
+  // The route has no project on the root compose screen; its composer does.
+  const composers = useComposers();
+  const composersRef = useRef(composers);
+  composersRef.current = composers;
 
   useEffect(() => {
     const onRequest = async (event: Event) => {
       if (running.current) return;
       running.current = true;
-      const { projectId } = (event as CustomEvent<NewThreadDetail>).detail;
+      const routeProjectId = (event as CustomEvent<NewThreadDetail>).detail.projectId;
+      const newThreadScope = composersRef.current
+        .map((composer) => composer.scope)
+        .find((scope) => scope.kind === "new-thread");
+      const projectId = routeProjectId ?? newThreadScope?.projectId ?? null;
       const compose = (hostId?: string) =>
         navigate.toCompose({ projectId: projectId ?? undefined, hostId, focusPrompt: true });
       try {
@@ -141,14 +155,21 @@ function BalanceSettings() {
   const rpc = useRpc<typeof rpcContract>();
   const [result, setResult] = useState<RankResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const latestRequest = useRef(0);
 
+  // Only the newest request may apply, so a poll that started before a
+  // preference change cannot restore the old preference and winner.
   const refresh = useCallback(() => {
+    const request = ++latestRequest.current;
     rpc.call("evaluate", { projectId: null }).then(
       (next) => {
+        if (request !== latestRequest.current) return;
         setResult(next);
         setError(null);
       },
-      (cause: unknown) => setError(errorMessage(cause)),
+      (cause: unknown) => {
+        if (request === latestRequest.current) setError(errorMessage(cause));
+      },
     );
   }, [rpc]);
 

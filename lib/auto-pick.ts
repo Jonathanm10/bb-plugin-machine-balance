@@ -54,6 +54,23 @@ export function onMachine<E extends DraftEnvironment>(environment: E, hostId: st
   return null;
 }
 
+/** bb's project checkout on one machine. */
+export type CheckoutEnvironment = {
+  type: "provider";
+  environmentProviderId: "project-checkout";
+  machine: { type: "existing"; hostId: string };
+  inputs: Record<string, never>;
+};
+
+export function checkoutOn(hostId: string): CheckoutEnvironment {
+  return {
+    type: "provider",
+    environmentProviderId: "project-checkout",
+    machine: { type: "existing", hostId },
+    inputs: {},
+  };
+}
+
 /** True when the draft is not where this plugin last put it. */
 export function isHandPicked(recorded: AutoPick | null, machine: string): boolean {
   return recorded !== null && recorded.hostId !== machine;
@@ -68,11 +85,11 @@ function stableJson(value: unknown): string {
 }
 
 /**
- * True when the draft's environment changed since the check started. An
- * absent environment is the composer reloading, not a change.
+ * True when the draft's environment changed since the check started.
+ * `initial` is undefined when the draft started with none selected.
  */
-export function environmentChanged(initial: DraftEnvironment, current: DraftEnvironment | undefined): boolean {
-  return current !== undefined && stableJson(current) !== stableJson(initial);
+export function environmentChanged(initial: DraftEnvironment | undefined, current: DraftEnvironment): boolean {
+  return initial === undefined || stableJson(current) !== stableJson(initial);
 }
 
 /** What to do once the pick returns. */
@@ -81,12 +98,19 @@ export type Placement<E> =
   /** Record the machine; `environment` is null when the draft is already on it. */
   | { kind: "place"; hostId: string; environment: E | null };
 
+/**
+ * `initial` is undefined when bb selected no environment, as for a project
+ * with no checkout on bb's primary machine: then the draft gets the project
+ * checkout on the chosen machine.
+ */
 export function placement<E extends DraftEnvironment>(
-  initial: E,
+  initial: E | undefined,
   chosenHostId: string | null,
-): Placement<E> {
+): Placement<E | CheckoutEnvironment> {
+  if (chosenHostId === null) return { kind: "leave" };
+  if (initial === undefined) return { kind: "place", hostId: chosenHostId, environment: checkoutOn(chosenHostId) };
   const before = machineOf(initial);
-  if (chosenHostId === null || before === null) return { kind: "leave" };
+  if (before === null) return { kind: "leave" };
   if (chosenHostId === before) return { kind: "place", hostId: chosenHostId, environment: null };
   const environment = onMachine(initial, chosenHostId);
   return environment === null ? { kind: "leave" } : { kind: "place", hostId: chosenHostId, environment };

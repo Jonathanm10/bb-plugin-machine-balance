@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
   HAND_PICK,
+  checkoutOn,
   environmentChanged,
   isHandPicked,
   machineOf,
@@ -124,8 +125,8 @@ describe("environmentChanged", () => {
     assert.equal(environmentChanged(checkout(SERVER), { type: "reuse" }), true);
   });
 
-  test("an absent environment is the composer reloading", () => {
-    assert.equal(environmentChanged(checkout(SERVER), undefined), false);
+  test("a draft that started with none counts as changed", () => {
+    assert.equal(environmentChanged(undefined, checkout(SERVER)), true);
   });
 });
 
@@ -140,6 +141,11 @@ describe("placement", () => {
 
   test("records without moving when the draft is already there", () => {
     assert.deepEqual(placement(checkout(M1), M1), { kind: "place", hostId: M1, environment: null });
+  });
+
+  test("gives a draft with no environment the checkout on the chosen machine", () => {
+    assert.deepEqual(placement(undefined, M1), { kind: "place", hostId: M1, environment: checkoutOn(M1) });
+    assert.deepEqual(placement(undefined, null), { kind: "leave" });
   });
 
   test("leaves the draft when no machine qualifies", () => {

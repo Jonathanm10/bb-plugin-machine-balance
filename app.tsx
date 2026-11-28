@@ -55,77 +55,100 @@ const writeAutoPick = (key: string, record: AutoPick) => localStorage.setItem(ke
 /**
  * Puts a new-thread draft on the machine `bb balance pick` returns, once per
  * draft. A machine the user picked by hand stays picked until the draft is sent.
+ * `sent` counts this draft's sends; each one starts a new cycle.
  */
-function AutoBalanceComposer({ composerKey, projectId }: { composerKey: string; projectId: string }) {
+function AutoBalanceComposer({
+  composerKey,
+  projectId,
+  sent,
+}: {
+  composerKey: string;
+  projectId: string;
+  sent: number;
+}) {
   const rpc = useRpc<typeof rpcContract>();
   const composer = useComposers().find((candidate) => candidate.key === composerKey);
   const latest = useRef(composer);
   latest.current = composer;
-  const environment =
-    composer?.selection?.projectId === projectId ? composer.selection.environment : undefined;
-  const machine = machineOf(environment);
+  const selection = composer?.selection?.projectId === projectId ? composer.selection : null;
+  const machine = machineOf(selection?.environment);
+  // "none": bb selected no environment, as for a project with no checkout on
+  // its primary machine.
+  const slot = selection === null ? null : (machine ?? (selection.environment === undefined ? "none" : null));
   const storageKey = autoPickKey(composerKey, projectId);
 
-  // One cycle per draft. `generation` drops a check whose draft is gone: sent,
-  // switched to another project, or unmounted.
-  const [cycle, setCycle] = useState(0);
+  // `generation` drops a check whose draft is gone: sent, switched to another
+  // project, or unmounted.
+  const [retry, setRetry] = useState(0);
   const generation = useRef(0);
   const phase = useRef<"settling" | "checking" | "done">("settling");
+  const checkingFrom = useRef<string | null>(null);
 
   useEffect(() => () => void generation.current++, []);
 
   useEffect(() => {
-    if (composer === undefined) return;
-    return composer.onSubmitted(() => {
-      // The draft may have visited other projects; none of their records
-      // belong to the next draft.
-      clearAutoPicks(composerKey);
-      generation.current++;
-      phase.current = "settling";
-      setCycle((value) => value + 1);
-    });
-  }, [composer?.key, composerKey]);
+    if (sent === 0) return;
+    generation.current++;
+    phase.current = "settling";
+  }, [sent]);
 
   // The composer reports provisional environments while it loads, and may
-  // move from a fallback machine to a remembered one, so wait until its
-  // machine has held still before reading it.
+  // move from a fallback machine to a remembered one, so wait until it has
+  // held still before reading it.
   useEffect(() => {
-    if (machine === null || phase.current !== "settling") return;
+    if (slot === null) return;
+    if (phase.current === "checking") {
+      // Saved at once, so the pick survives navigating away mid-check.
+      // A draft that started with none may just be finishing its load: the
+      // result handler retries that case instead.
+      const from = checkingFrom.current;
+      if (from !== null && machine !== null && machine !== from) writeAutoPick(storageKey, HAND_PICK);
+      return;
+    }
+    if (phase.current !== "settling") return;
     const timer = window.setTimeout(() => {
-      const initial = latest.current?.selection?.environment;
+      const current = latest.current;
+      if (current?.selection?.projectId !== projectId) return;
+      const initial = current.selection.environment;
       const before = machineOf(initial);
-      if (initial === undefined || before === null) return;
-      if (isHandPicked(readAutoPick(storageKey), before)) {
+      if (initial !== undefined && before === null) return;
+      const recorded = readAutoPick(storageKey);
+      if (before === null ? recorded?.hostId === null : isHandPicked(recorded, before)) {
         phase.current = "done";
         return;
       }
       phase.current = "checking";
+      checkingFrom.current = before;
       const ownGeneration = generation.current;
       const stale = () => generation.current !== ownGeneration;
       void rpc
         .call("evaluate", { projectId })
         .then(async (result) => {
-          const current = latest.current;
-          if (stale() || current === undefined) return;
-          if (current.selection?.projectId !== projectId) {
-            // The composer is between projects: try again once it settles.
+          const now = latest.current;
+          if (stale() || now === undefined) return;
+          // The composer is between projects, or bb selected an environment
+          // for a draft that had none: try again once it settles.
+          if (
+            now.selection?.projectId !== projectId ||
+            (initial === undefined && now.selection.environment !== undefined)
+          ) {
             phase.current = "settling";
-            setCycle((value) => value + 1);
+            setRetry((value) => value + 1);
             return;
           }
           phase.current = "done";
-          const now = current.selection.environment;
-          // A picker is open mid-choice (Reuse before a worktree is chosen):
-          // leave it, and check again next time the draft opens.
-          if (now === undefined) return;
-          if (environmentChanged(initial, now)) {
+          const environment = now.selection.environment;
+          if (environment !== undefined && environmentChanged(initial, environment)) {
             writeAutoPick(storageKey, HAND_PICK);
             return;
           }
+          // A picker is open mid-choice (Reuse before a worktree is chosen):
+          // leave it, and check again next time the draft opens.
+          if (environment === undefined && initial !== undefined) return;
           const next = placement(initial, result.chosenHostId);
           if (next.kind === "leave") {
             // Remember where the draft stays, so a later change reads as a hand pick.
-            writeAutoPick(storageKey, { hostId: before });
+            if (before !== null) writeAutoPick(storageKey, { hostId: before });
             if (result.chosenHostId === null) {
               toast("No machine qualifies for balancing", { description: skipSummary(result) });
             }
@@ -135,14 +158,14 @@ function AutoBalanceComposer({ composerKey, projectId }: { composerKey: string; 
             writeAutoPick(storageKey, { hostId: next.hostId });
             return;
           }
-          const settled = await current.setSelection({ environment: next.environment });
+          const settled = await now.setSelection({ environment: next.environment });
           if (stale()) return;
           if (settled.environment === undefined) {
             // bb has no usable environment for this draft on that machine.
             // Nothing else is selected yet, so putting it back undoes no pick.
-            await current.setSelection({ environment: initial });
-            writeAutoPick(storageKey, { hostId: before });
-            console.warn(`[machine-balance] ${next.hostId} could not take this draft; kept ${before}`);
+            if (initial !== undefined) await now.setSelection({ environment: initial });
+            if (before !== null) writeAutoPick(storageKey, { hostId: before });
+            console.warn(`[machine-balance] ${next.hostId} could not take this draft; kept ${before ?? "none"}`);
             return;
           }
           const landed = machineOf(settled.environment);
@@ -156,13 +179,46 @@ function AutoBalanceComposer({ composerKey, projectId }: { composerKey: string; 
         });
     }, SETTLE_MS);
     return () => window.clearTimeout(timer);
-  }, [machine, cycle, rpc, storageKey, projectId]);
+  }, [slot, sent, retry, rpc, storageKey, projectId]);
 
   return null;
 }
 
+/**
+ * Listens for sends here rather than in each composer: bb reports a send once
+ * the thread exists, after the composer may have left the screen.
+ */
 function AutoBalance() {
   const composers = useComposers();
+  const subscriptions = useRef(new Map<string, () => void>());
+  const [sends, setSends] = useState<ReadonlyMap<string, number>>(new Map());
+
+  useEffect(() => {
+    for (const composer of composers) {
+      if (composer.scope.kind !== "new-thread" || composer.scope.projectId === null) continue;
+      const id = `${composer.key}:${composer.scope.projectId}`;
+      if (subscriptions.current.has(id)) continue;
+      const composerKey = composer.key;
+      subscriptions.current.set(
+        id,
+        composer.onSubmitted(() => {
+          // The draft may have visited other projects; none of their records
+          // belong to the next draft.
+          clearAutoPicks(composerKey);
+          setSends((current) => new Map(current).set(composerKey, (current.get(composerKey) ?? 0) + 1));
+        }),
+      );
+    }
+  }, [composers]);
+
+  useEffect(() => {
+    const active = subscriptions.current;
+    return () => {
+      for (const dispose of active.values()) dispose();
+      active.clear();
+    };
+  }, []);
+
   return (
     <>
       {composers.map((composer) =>
@@ -171,6 +227,7 @@ function AutoBalance() {
             key={`${composer.key}:${composer.scope.projectId}`}
             composerKey={composer.key}
             projectId={composer.scope.projectId}
+            sent={sends.get(composer.key) ?? 0}
           />
         ) : null,
       )}

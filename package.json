@@ -2,6 +2,23 @@
   "name": "bb-plugin-machine-balance",
   "version": "0.1.0",
   "description": "Starts new threads on the least-loaded connected machine, using T3 Code's load-balancing rule.",
+  "license": "MIT",
+  "author": "Jonathan M.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Jonathanm10/bb-plugin-machine-balance.git"
+  },
+  "homepage": "https://github.com/Jonathanm10/bb-plugin-machine-balance#readme",
+  "bugs": {
+    "url": "https://github.com/Jonathanm10/bb-plugin-machine-balance/issues"
+  },
+  "keywords": [
+    "bb-plugin",
+    "machines",
+    "load-balancing",
+    "remote",
+    "multi-machine"
+  ],
   "type": "module",
   "engines": {
     "bb": ">=0.50",

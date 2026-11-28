@@ -27,3 +27,7 @@ names the reasons.
 
 Preferences are stored in this plugin's storage on the bb server. Nothing
 leaves your machines.
+
+## Requirements
+
+BB 0.50 or newer, and at least two connected machines to have an effect.

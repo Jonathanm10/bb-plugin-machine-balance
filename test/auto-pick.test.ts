@@ -125,9 +125,6 @@ describe("environmentChanged", () => {
     assert.equal(environmentChanged(checkout(SERVER), { type: "reuse" }), true);
   });
 
-  test("a draft that started with none counts as changed", () => {
-    assert.equal(environmentChanged(undefined, checkout(SERVER)), true);
-  });
 });
 
 describe("placement", () => {

@@ -43,6 +43,8 @@ function skipSummary({ evaluations }: RankResult): string {
 
 // bb's root composer keeps one draft key across projects, so the record is per
 // draft and project.
+type Composer = ReturnType<typeof useComposers>[number];
+
 const autoPickKey = (composerKey: string, projectId: string) =>
   `machine-balance:auto-pick:${composerKey}:${projectId}`;
 const readAutoPick = (key: string) => parseAutoPick(localStorage.getItem(key));
@@ -138,7 +140,7 @@ function AutoBalanceComposer({
           }
           phase.current = "done";
           const environment = now.selection.environment;
-          if (environment !== undefined && environmentChanged(initial, environment)) {
+          if (initial !== undefined && environment !== undefined && environmentChanged(initial, environment)) {
             writeAutoPick(storageKey, HAND_PICK);
             return;
           }
@@ -186,35 +188,38 @@ function AutoBalanceComposer({
 
 /**
  * Listens for sends here rather than in each composer: bb reports a send once
- * the thread exists, after the composer may have left the screen.
+ * the thread exists, after the composer may have left the screen. A listener
+ * follows its handle across projects, and outlives it until bb hands out a
+ * new handle for the same draft.
  */
 function AutoBalance() {
   const composers = useComposers();
-  const subscriptions = useRef(new Map<string, () => void>());
+  const subscriptions = useRef(new Map<string, { handle: Composer; dispose: () => void }>());
   const [sends, setSends] = useState<ReadonlyMap<string, number>>(new Map());
 
   useEffect(() => {
     for (const composer of composers) {
-      if (composer.scope.kind !== "new-thread" || composer.scope.projectId === null) continue;
-      const id = `${composer.key}:${composer.scope.projectId}`;
-      if (subscriptions.current.has(id)) continue;
+      if (composer.scope.kind !== "new-thread") continue;
       const composerKey = composer.key;
-      subscriptions.current.set(
-        id,
-        composer.onSubmitted(() => {
+      const existing = subscriptions.current.get(composerKey);
+      if (existing?.handle === composer) continue;
+      existing?.dispose();
+      subscriptions.current.set(composerKey, {
+        handle: composer,
+        dispose: composer.onSubmitted(() => {
           // The draft may have visited other projects; none of their records
           // belong to the next draft.
           clearAutoPicks(composerKey);
           setSends((current) => new Map(current).set(composerKey, (current.get(composerKey) ?? 0) + 1));
         }),
-      );
+      });
     }
   }, [composers]);
 
   useEffect(() => {
     const active = subscriptions.current;
     return () => {
-      for (const dispose of active.values()) dispose();
+      for (const { dispose } of active.values()) dispose();
       active.clear();
     };
   }, []);

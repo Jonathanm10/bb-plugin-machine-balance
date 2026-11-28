@@ -84,12 +84,9 @@ function stableJson(value: unknown): string {
   );
 }
 
-/**
- * True when the draft's environment changed since the check started.
- * `initial` is undefined when the draft started with none selected.
- */
-export function environmentChanged(initial: DraftEnvironment | undefined, current: DraftEnvironment): boolean {
-  return initial === undefined || stableJson(current) !== stableJson(initial);
+/** True when the draft's environment changed since the check started. */
+export function environmentChanged(initial: DraftEnvironment, current: DraftEnvironment): boolean {
+  return stableJson(current) !== stableJson(initial);
 }
 
 /** What to do once the pick returns. */

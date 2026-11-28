@@ -25,10 +25,10 @@ function probed(
   return { hostId, name: hostId, preference, kind: "probed", resources: sample, receivedAt };
 }
 
-// Measured on the operator's two machines.
+// Two example machines: an 18-core server and a 10-core M1.
 const server = (preference: Preference) =>
   probed(
-    "host_vbymrygc8v",
+    "host_server",
     resources({
       cpuCount: 18,
       cpuUtilization: 0.076,
@@ -39,7 +39,7 @@ const server = (preference: Preference) =>
   );
 const m1 = (preference: Preference) =>
   probed(
-    "host_ptg3bmj3ng",
+    "host_m1",
     resources({
       cpuCount: 10,
       cpuUtilization: 0.11,
@@ -57,14 +57,14 @@ function reasonFor(candidate: Candidate): string | null {
 describe("rank", () => {
   test("picks the server at Normal/Normal and scores weight × cores × idle CPU × free memory", () => {
     const result = rank([server("normal"), m1("normal")], NOW);
-    assert.equal(result.chosenHostId, "host_vbymrygc8v");
+    assert.equal(result.chosenHostId, "host_server");
     const scores = result.evaluations.map((e) => (e.kind === "eligible" ? e.score : null));
     assert.ok(Math.abs(scores[0]! - 50 * 18 * 0.924 * 0.85) < 1e-6);
     assert.ok(Math.abs(scores[1]! - 50 * 10 * 0.89 * 0.8) < 1e-6);
   });
 
   test("picks the M1 when the server is Less often and the M1 is Prefer", () => {
-    assert.equal(rank([server("less-often"), m1("prefer")], NOW).chosenHostId, "host_ptg3bmj3ng");
+    assert.equal(rank([server("less-often"), m1("prefer")], NOW).chosenHostId, "host_m1");
   });
 
   test("a tie keeps the first candidate", () => {

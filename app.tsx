@@ -189,37 +189,36 @@ function AutoBalanceComposer({
 /**
  * Listens for sends here rather than in each composer: bb reports a send once
  * the thread exists, after the composer may have left the screen. A listener
- * follows its handle across projects, and outlives it until bb hands out a
- * new handle for the same draft.
+ * follows its handle across projects. bb hands out a new handle when the
+ * composer comes back on screen; the old listener stays, as its send may
+ * still be pending.
  */
 function AutoBalance() {
   const composers = useComposers();
-  const subscriptions = useRef(new Map<string, { handle: Composer; dispose: () => void }>());
+  const subscriptions = useRef(new Map<Composer, () => void>());
   const [sends, setSends] = useState<ReadonlyMap<string, number>>(new Map());
 
   useEffect(() => {
     for (const composer of composers) {
       if (composer.scope.kind !== "new-thread") continue;
+      if (subscriptions.current.has(composer)) continue;
       const composerKey = composer.key;
-      const existing = subscriptions.current.get(composerKey);
-      if (existing?.handle === composer) continue;
-      existing?.dispose();
-      subscriptions.current.set(composerKey, {
-        handle: composer,
-        dispose: composer.onSubmitted(() => {
+      subscriptions.current.set(
+        composer,
+        composer.onSubmitted(() => {
           // The draft may have visited other projects; none of their records
           // belong to the next draft.
           clearAutoPicks(composerKey);
           setSends((current) => new Map(current).set(composerKey, (current.get(composerKey) ?? 0) + 1));
         }),
-      });
+      );
     }
   }, [composers]);
 
   useEffect(() => {
     const active = subscriptions.current;
     return () => {
-      for (const { dispose } of active.values()) dispose();
+      for (const dispose of active.values()) dispose();
       active.clear();
     };
   }, []);

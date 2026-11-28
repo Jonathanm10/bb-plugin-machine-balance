@@ -10,7 +10,10 @@ using T3 Code's load-balancing rule.
   to sample its CPU and memory (`vm_stat` on macOS, `/proc/meminfo` on Linux).
 - `server.ts`: probes machines, ranks them, serves the app's RPCs and the
   `bb balance` CLI, and stores preferences in plugin kv.
-- `app.tsx`: the new-thread command (Mod+Shift+B) and the settings section.
+- `app.tsx`: moves each new-thread draft to the chosen machine, and the
+  settings section.
+- `lib/auto-pick.ts`: the pure rules for that move: which machine a draft is
+  on, how to move it, and when a hand pick wins.
 - `skills/machine-balance/SKILL.md`: tells agents how to use `bb balance`.
 
 ## Use
@@ -25,7 +28,7 @@ bb balance prefer <machine-id-or-name> <prefer|normal|less-often|manual-only>
 
 ```sh
 npm install
-npm test                 # node:test unit tests for rank and the vm_stat parser
+npm test                 # node:test unit tests for rank, auto-pick and the vm_stat parser
 npx tsc -p . --noEmit
 bb plugin build
 bb plugin install . --yes

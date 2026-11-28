@@ -1,14 +1,17 @@
-// Machine Balance frontend: a command that opens a new thread on the
-// least-busy machine, and a settings section with each machine's preference.
+// Machine Balance frontend: puts each new-thread draft on the least-busy
+// machine, and a settings section with each machine's preference.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
+import { definePluginApp, useComposers, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import {
-  definePluginApp,
-  useBbNavigate,
-  useComposers,
-  useRealtime,
-  useRpc,
-} from "@get-bb/plugin-sdk/app";
+  HAND_PICK,
+  environmentChanged,
+  isHandPicked,
+  machineOf,
+  parseAutoPick,
+  placement,
+  type AutoPick,
+} from "@/lib/auto-pick";
 import {
   PREFERENCES,
   PREFERENCE_LABEL,
@@ -21,11 +24,9 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { cn } from "@/lib/utils";
 import type { PREFERENCES_CHANGED, rpcContract } from "./server";
 
-const NEW_THREAD_EVENT = "machine-balance:new-thread";
 const CHANGED: typeof PREFERENCES_CHANGED = "preferences-changed";
 const REFRESH_MS = 5_000;
-
-type NewThreadDetail = { projectId: string | null };
+const SETTLE_MS = 300;
 
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const percent = (value: number) => `${Math.round(value * 100)}%`;
@@ -40,52 +41,202 @@ function skipSummary({ evaluations }: RankResult): string {
     .join(" · ");
 }
 
+// bb's root composer keeps one draft key across projects, so the record is per
+// draft and project.
+type Composer = ReturnType<typeof useComposers>[number];
+
+const autoPickKey = (composerKey: string, projectId: string) =>
+  `machine-balance:auto-pick:${composerKey}:${projectId}`;
+const readAutoPick = (key: string) => parseAutoPick(localStorage.getItem(key));
+function clearAutoPicks(composerKey: string) {
+  const prefix = autoPickKey(composerKey, "");
+  for (const key of Object.keys(localStorage)) if (key.startsWith(prefix)) localStorage.removeItem(key);
+}
+const writeAutoPick = (key: string, record: AutoPick) => localStorage.setItem(key, JSON.stringify(record));
+
 /**
- * Commands run outside React, so the command dispatches a window event and this
- * always-mounted overlay owns the RPC call and the navigation.
+ * Puts a new-thread draft on the machine `bb balance pick` returns, once per
+ * draft. A machine the user picked by hand stays picked until the draft is sent.
+ * `sent` counts this draft's sends; each one starts a new cycle.
  */
-function NewThreadLauncher() {
+function AutoBalanceComposer({
+  composerKey,
+  projectId,
+  sent,
+}: {
+  composerKey: string;
+  projectId: string;
+  sent: number;
+}) {
   const rpc = useRpc<typeof rpcContract>();
-  const navigate = useBbNavigate();
-  const running = useRef(false);
-  // The route has no project on the root compose screen; its composer does.
-  const composers = useComposers();
-  const composersRef = useRef(composers);
-  composersRef.current = composers;
+  const composer = useComposers().find((candidate) => candidate.key === composerKey);
+  const latest = useRef(composer);
+  latest.current = composer;
+  const selection = composer?.selection?.projectId === projectId ? composer.selection : null;
+  const machine = machineOf(selection?.environment);
+  // "none": bb selected no environment, as for a project with no checkout on
+  // its primary machine.
+  const slot = selection === null ? null : (machine ?? (selection.environment === undefined ? "none" : null));
+  const storageKey = autoPickKey(composerKey, projectId);
+
+  // `generation` drops a check whose draft is gone: sent, switched to another
+  // project, or unmounted.
+  const [retry, setRetry] = useState(0);
+  const generation = useRef(0);
+  const phase = useRef<"settling" | "checking" | "done">("settling");
+  const checkingFrom = useRef<string | null>(null);
+
+  useEffect(() => () => void generation.current++, []);
 
   useEffect(() => {
-    const onRequest = async (event: Event) => {
-      if (running.current) return;
-      running.current = true;
-      const routeProjectId = (event as CustomEvent<NewThreadDetail>).detail.projectId;
-      const newThreadScope = composersRef.current
-        .map((composer) => composer.scope)
-        .find((scope) => scope.kind === "new-thread");
-      const projectId = routeProjectId ?? newThreadScope?.projectId ?? null;
-      const compose = (hostId?: string) =>
-        navigate.toCompose({ projectId: projectId ?? undefined, hostId, focusPrompt: true });
-      try {
-        const result = await rpc.call("evaluate", { projectId });
-        if (result.chosenHostId === null) {
-          toast("No machine qualifies for balancing", {
-            description: `${skipSummary(result)}. Choose a machine yourself.`,
-          });
-          compose();
-        } else {
-          compose(result.chosenHostId);
-        }
-      } catch (error) {
-        toast.error(`Machine Balance could not check machines: ${errorMessage(error)}`);
-        compose();
-      } finally {
-        running.current = false;
+    if (sent === 0) return;
+    generation.current++;
+    phase.current = "settling";
+  }, [sent]);
+
+  // The composer reports provisional environments while it loads, and may
+  // move from a fallback machine to a remembered one, so wait until it has
+  // held still before reading it.
+  useEffect(() => {
+    if (slot === null) return;
+    if (phase.current === "checking") {
+      // Saved at once, so the pick survives navigating away mid-check.
+      // A draft that started with none may just be finishing its load: the
+      // result handler retries that case instead.
+      const from = checkingFrom.current;
+      if (from !== null && machine !== null && machine !== from) writeAutoPick(storageKey, HAND_PICK);
+      return;
+    }
+    if (phase.current !== "settling") return;
+    const timer = window.setTimeout(() => {
+      const current = latest.current;
+      if (current?.selection?.projectId !== projectId) return;
+      const initial = current.selection.environment;
+      const before = machineOf(initial);
+      if (initial !== undefined && before === null) return;
+      const recorded = readAutoPick(storageKey);
+      if (before === null ? recorded?.hostId === null : isHandPicked(recorded, before)) {
+        phase.current = "done";
+        return;
       }
-    };
-    window.addEventListener(NEW_THREAD_EVENT, onRequest);
-    return () => window.removeEventListener(NEW_THREAD_EVENT, onRequest);
-  }, [rpc, navigate]);
+      phase.current = "checking";
+      checkingFrom.current = before;
+      const ownGeneration = generation.current;
+      const stale = () => generation.current !== ownGeneration;
+      void rpc
+        .call("evaluate", { projectId })
+        .then(async (result) => {
+          const now = latest.current;
+          if (stale() || now === undefined) return;
+          // The composer is between projects, or bb selected an environment
+          // for a draft that had none: try again once it settles.
+          if (
+            now.selection?.projectId !== projectId ||
+            (initial === undefined && now.selection.environment !== undefined)
+          ) {
+            phase.current = "settling";
+            setRetry((value) => value + 1);
+            return;
+          }
+          phase.current = "done";
+          const environment = now.selection.environment;
+          if (initial !== undefined && environment !== undefined && environmentChanged(initial, environment)) {
+            writeAutoPick(storageKey, HAND_PICK);
+            return;
+          }
+          // A picker is open mid-choice (Reuse before a worktree is chosen):
+          // leave it, and check again next time the draft opens.
+          if (environment === undefined && initial !== undefined) return;
+          const next = placement(initial, result.chosenHostId);
+          if (next.kind === "leave") {
+            // Remember where the draft stays, so a later change reads as a hand pick.
+            if (before !== null) writeAutoPick(storageKey, { hostId: before });
+            if (result.chosenHostId === null) {
+              toast("No machine qualifies for balancing", { description: skipSummary(result) });
+            }
+            return;
+          }
+          if (next.environment === null) {
+            writeAutoPick(storageKey, { hostId: next.hostId });
+            return;
+          }
+          const settled = await now.setSelection({ environment: next.environment });
+          if (stale()) return;
+          if (settled.environment === undefined) {
+            // bb has no usable environment for this draft on that machine.
+            // Nothing else is selected yet, so putting it back undoes no pick.
+            if (initial !== undefined) await now.setSelection({ environment: initial });
+            if (before !== null) writeAutoPick(storageKey, { hostId: before });
+            console.warn(`[machine-balance] ${next.hostId} could not take this draft; kept ${before ?? "none"}`);
+            return;
+          }
+          const landed = machineOf(settled.environment);
+          // Anything other than the requested machine was picked while bb settled.
+          writeAutoPick(storageKey, landed === next.hostId ? { hostId: next.hostId } : HAND_PICK);
+        })
+        .catch((error: unknown) => {
+          if (stale()) return;
+          phase.current = "done";
+          toast.error(`Machine Balance could not check machines: ${errorMessage(error)}`);
+        });
+    }, SETTLE_MS);
+    return () => window.clearTimeout(timer);
+  }, [slot, sent, retry, rpc, storageKey, projectId]);
 
   return null;
+}
+
+/**
+ * Listens for sends here rather than in each composer: bb reports a send once
+ * the thread exists, after the composer may have left the screen. A listener
+ * follows its handle across projects. bb hands out a new handle when the
+ * composer comes back on screen; the old listener stays, as its send may
+ * still be pending.
+ */
+function AutoBalance() {
+  const composers = useComposers();
+  const subscriptions = useRef(new Map<Composer, () => void>());
+  const [sends, setSends] = useState<ReadonlyMap<string, number>>(new Map());
+
+  useEffect(() => {
+    for (const composer of composers) {
+      if (composer.scope.kind !== "new-thread") continue;
+      if (subscriptions.current.has(composer)) continue;
+      const composerKey = composer.key;
+      subscriptions.current.set(
+        composer,
+        composer.onSubmitted(() => {
+          // The draft may have visited other projects; none of their records
+          // belong to the next draft.
+          clearAutoPicks(composerKey);
+          setSends((current) => new Map(current).set(composerKey, (current.get(composerKey) ?? 0) + 1));
+        }),
+      );
+    }
+  }, [composers]);
+
+  useEffect(() => {
+    const active = subscriptions.current;
+    return () => {
+      for (const dispose of active.values()) dispose();
+      active.clear();
+    };
+  }, []);
+
+  return (
+    <>
+      {composers.map((composer) =>
+        composer.scope.kind === "new-thread" && composer.scope.projectId !== null ? (
+          <AutoBalanceComposer
+            key={`${composer.key}:${composer.scope.projectId}`}
+            composerKey={composer.key}
+            projectId={composer.scope.projectId}
+            sent={sends.get(composer.key) ?? 0}
+          />
+        ) : null,
+      )}
+    </>
+  );
 }
 
 function machineDetail(evaluation: Evaluation): string {
@@ -248,23 +399,12 @@ function BalanceSettings() {
 }
 
 export default definePluginApp((app) => {
-  app.slots.experimental_appOverlay({ id: "new-thread-launcher", component: NewThreadLauncher });
+  app.slots.experimental_appOverlay({ id: "auto-balance", component: AutoBalance });
   app.slots.settingsSection({
     id: "machines",
     title: "Machines",
     description:
       "New threads start on the machine with the most free CPU and memory, weighted by each machine's preference.",
     component: BalanceSettings,
-  });
-  app.commands.register({
-    id: "new-thread",
-    title: "Machine Balance: new thread on least-busy machine",
-    // Mod+Shift+N is bb Desktop's window.new (and Chrome's incognito window).
-    defaultShortcut: { key: "b", mod: true, shift: true },
-    run: ({ projectId }) => {
-      window.dispatchEvent(
-        new CustomEvent<NewThreadDetail>(NEW_THREAD_EVENT, { detail: { projectId } }),
-      );
-    },
   });
 });

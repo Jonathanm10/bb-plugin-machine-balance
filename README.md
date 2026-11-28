@@ -76,6 +76,13 @@ bb plugin reload machine-balance
 - `app.tsx`: moves each new-thread draft to the chosen machine, and renders the settings section.
 - `lib/auto-pick.ts`: the pure rules for that move.
 
+## More BB plugins by Jonathan M.
+
+- [Shelves](https://github.com/Jonathanm10/bb-plugin-shelves): a sidebar with Working, Active and Settled shelves, snooze, and automatic settling.
+- [Hunch](https://github.com/Jonathanm10/bb-plugin-hunch): predicts your next prompt from a fork of the thread's own session.
+- [Project Picker](https://github.com/Jonathanm10/bb-plugin-project-picker): Cmd+N opens a searchable project list and starts a new thread in the one you pick.
+- [Thread On Branch](https://github.com/Jonathanm10/bb-plugin-thread-on-branch): adds "New thread on `<branch>`" to every thread menu.
+
 ## Credits
 
 The ranking rule and the host sampler are ported from [T3 Code](https://github.com/pingdotgg/t3code) by T3 Tools Inc. (`packages/client-runtime/src/load-balancing.ts` and `apps/server/src/resourceTelemetry/HostResources.ts`).

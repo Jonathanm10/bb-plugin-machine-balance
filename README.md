@@ -1,10 +1,10 @@
 # Machine Balance
 
-A [BB](https://getbb.app) plugin that starts each new thread on the connected machine with the most free CPU and memory. It uses the load-balancing rule from [T3 Code](https://github.com/pingdotgg/t3code).
+A [BB](https://getbb.app) plugin that starts each new thread on the connected machine with the most free CPU and memory, weighted by a preference you set per machine. It uses the load-balancing rule from [T3 Code](https://github.com/pingdotgg/t3code).
 
 ## What you get
 
-- **New threads pick their machine.** The composer opens on BB's usual machine, then moves to the best one for the project. A machine you pick by hand stays picked until you send the thread.
+- **New threads pick their machine.** The composer opens on BB's usual machine, then moves to the best one for the project. A machine you pick by hand stays picked until you send the thread, and a draft that points at a folder on one machine stays on that machine.
 - **A Machines settings section.** It shows each machine's live load, its score, the machine chosen right now, and a preference: Prefer, Normal, Less often, or Manual only.
 - **A `bb balance` command.** Agents use it to spawn child threads on the least-busy machine.
 

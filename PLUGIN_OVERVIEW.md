@@ -1,16 +1,19 @@
-New threads go to the machine with the most free CPU and memory, the same rule
-T3 Code uses to balance threads across machines.
+New threads go to the machine with the most free CPU and memory, weighted by a
+preference you set per machine. It is the rule T3 Code uses to balance threads
+across machines.
 
 ## What you get
 
 - Every new thread starts on the best machine for its project. The composer
   opens on bb's usual machine, then moves to the chosen one. A machine you
-  pick by hand stays picked until you send the thread.
+  pick by hand stays picked until you send the thread, and a draft that points
+  at a folder on one machine stays on that machine.
 - A **Machines** section in this plugin's settings with each machine's live
   load, its score, the machine chosen right now, and a preference: Prefer,
   Normal, Less often, or Manual only.
-- A `bb balance` command, so agents can spawn child threads on the least-busy
-  machine with `bb thread spawn --machine "$(bb balance pick --project "$BB_PROJECT_ID")"`.
+- A `bb balance` command and a bundled skill, so agents can spawn child threads
+  on the least-busy machine: `bb balance pick --project <id>` prints the
+  machine to pass to `bb thread spawn --machine`.
 
 ## How it works
 

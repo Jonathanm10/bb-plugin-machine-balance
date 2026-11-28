@@ -20,7 +20,7 @@ Install **Machine Balance** from the plugin marketplace in BB's settings, or fro
 bb plugin install git:https://github.com/Jonathanm10/bb-plugin-machine-balance.git@^0.1.0
 ```
 
-The plugin ID is `machine-balance` and the CLI is `bb balance`. Preferences are in the **Machines** section of the plugin's settings.
+The plugin ID is `machine-balance` and the CLI is `bb balance`. Preferences are under **Settings > Plugins > Machine Balance**, in the **Machines** section.
 
 ## How a machine is scored
 

@@ -18,13 +18,16 @@
       ]
     },
     "noEmit": true,
-    "skipLibCheck": false
+    "skipLibCheck": false,
+    "allowImportingTsExtensions": true
   },
   "include": [
     "server.ts",
     "app.tsx",
+    "host.ts",
+    "contract.ts",
     "components",
     "lib",
-    "hooks"
+    "test"
   ]
 }

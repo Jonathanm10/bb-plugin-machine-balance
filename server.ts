@@ -1,225 +1,334 @@
-// bb-plugin-machine-balance — a BB plugin backend entry.
-//
-// The default export is a factory that receives the plugin API. BB supplies
-// the tiny defineRpcContract runtime helper; the API type remains type-only.
-//
-// The example is a todo list. One store in bb.storage.kv serves three
-// surfaces: the Example todos page (app.tsx, over RPC), the `bb machine-balance` CLI
-// command (below), and the skill in skills/example-todos/SKILL.md that tells
-// agents how to use that command. A write from any surface publishes a realtime signal so
-// every open page refetches.
-import { randomUUID } from "node:crypto";
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+// Machine Balance: picks the least-loaded connected machine for a new thread
+// with T3 Code's rule (lib/balance.ts). Each machine reports its own load
+// through the bb.host entry (host.ts); this server ranks them for the app's
+// command and settings section and for the `bb balance` CLI.
+import {
+  PluginCliError,
+  cliCommand,
+  defineCli,
+  defineRpcContract,
+  experimental_PluginRpcRefusal,
+  type BbPluginApi,
+} from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { hostContract, hostResourcesSchema } from "./contract.ts";
+import {
+  DEFAULT_PREFERENCE,
+  PREFERENCES,
+  PREFERENCE_LABEL,
+  SKIP_LABEL,
+  SKIP_REASONS,
+  rank,
+  type Candidate,
+  type Evaluation,
+  type HostResources,
+  type Preference,
+  type RankResult,
+} from "./lib/balance.ts";
 
-const todoSchema = z.object({
-  id: z.string(),
-  title: z.string(),
-  done: z.boolean(),
-  createdAt: z.string(),
+const preferenceSchema = z.enum(PREFERENCES);
+const machineFields = {
+  hostId: z.string(),
+  name: z.string(),
+  preference: preferenceSchema,
+  resources: hostResourcesSchema.nullable(),
+};
+const rankResultSchema = z.object({
+  chosenHostId: z.string().nullable(),
+  evaluations: z.array(
+    z.discriminatedUnion("kind", [
+      z.object({ ...machineFields, kind: z.literal("eligible"), score: z.number() }),
+      z.object({ ...machineFields, kind: z.literal("skipped"), reason: z.enum(SKIP_REASONS) }),
+    ]),
+  ),
 });
-export type Todo = z.infer<typeof todoSchema>;
 
-// Both schemas run at the wire boundary. Handler input/output are inferred
-// from the shared contract; app.tsx imports only its type.
 export const rpcContract = defineRpcContract({
-  todos_list: {
-    input: z.null(),
-    output: z.object({ todos: z.array(todoSchema) }),
+  evaluate: {
+    input: z.object({ projectId: z.string().min(1).nullable() }).strict(),
+    output: rankResultSchema,
   },
-  todos_add: {
-    input: z.object({ title: z.string().trim().min(1).max(200) }),
-    output: todoSchema,
-  },
-  todos_set_done: {
-    input: z.object({ id: z.string(), done: z.boolean() }),
-    output: todoSchema,
-  },
-  todos_remove: {
-    input: z.object({ id: z.string() }),
-    output: z.object({ removed: z.boolean() }),
+  setPreference: {
+    input: z.object({ hostId: z.string().min(1), preference: preferenceSchema }).strict(),
+    output: z.object({ hostId: z.string(), preference: preferenceSchema }),
   },
 });
 
-/** Realtime channel app.tsx listens on; the payload is the todo count. */
-const TODOS_CHANGED = "todos-changed";
+/** Realtime channel the settings section refetches on. */
+export const PREFERENCES_CHANGED = "preferences-changed";
+const PREFERENCES_KEY = "preferences";
+// Stored values are untrusted: an unknown preference reads as Normal, and a
+// malformed record reads as every machine at Normal.
+const storedPreferencesSchema = z
+  .record(z.string(), preferenceSchema.catch(DEFAULT_PREFERENCE))
+  .catch({});
+const PROBE_TIMEOUT_MS = 3_000;
+const NAME_WIDTH = 32;
 
-export default async function plugin(bb: BbPluginApi) {
-  bb.log.info("loaded");
+const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
+const percent = (value: number) => `${(value * 100).toFixed(1)}%`;
+const normalizeName = (name: string) => name.toLowerCase().replace(/[‘’]/g, "'").trim();
 
-  // Declarative settings — rendered in BB's settings UI and editable with
-  // `bb plugin config machine-balance`. Add `secret: true` for values like API keys.
-  // Settings are read once per load: reload the plugin after changing one.
-  const settings = bb.settings.define({
-    showDone: {
-      type: "boolean",
-      label: "Show completed todos",
-      default: true,
-    },
-  });
-  const { showDone } = await settings.get();
+export default function plugin(bb: BbPluginApi) {
+  const host = bb.hosts.experimental_client({ contract: hostContract });
 
-  // Namespaced key-value storage in bb.db (JSON values, up to 256KB each).
-  // For bigger or relational data use bb.storage.database().
-  async function readTodos(): Promise<Todo[]> {
-    return (await bb.storage.kv.get<Todo[]>("todos")) ?? [];
-  }
-  async function writeTodos(todos: Todo[]): Promise<void> {
-    await bb.storage.kv.set("todos", todos);
-    // Ephemeral broadcast to every connected client; nothing is persisted.
-    bb.realtime.publish(TODOS_CHANGED, { count: todos.length });
+  async function readPreferences(): Promise<Record<string, Preference>> {
+    return storedPreferencesSchema.parse(await bb.storage.kv.get<unknown>(PREFERENCES_KEY));
   }
 
-  async function listTodos(): Promise<Todo[]> {
-    const todos = await readTodos();
-    return showDone ? todos : todos.filter((todo) => !todo.done);
+  // One read-modify-write at a time, so two quick changes never drop one.
+  let writes: Promise<unknown> = Promise.resolve();
+  function writePreference(hostId: string, preference: Preference): Promise<void> {
+    const write = writes.then(async () => {
+      const { [hostId]: _previous, ...others } = await readPreferences();
+      await bb.storage.kv.set(
+        PREFERENCES_KEY,
+        preference === DEFAULT_PREFERENCE ? others : { ...others, [hostId]: preference },
+      );
+      bb.realtime.publish(PREFERENCES_CHANGED, { hostId, preference });
+    });
+    writes = write.catch(() => undefined);
+    return write;
   }
-  async function addTodo(title: string): Promise<Todo> {
-    const todo: Todo = {
-      id: randomUUID().slice(0, 8),
-      title,
-      done: false,
-      createdAt: new Date().toISOString(),
-    };
-    await writeTodos([...(await readTodos()), todo]);
-    return todo;
+
+  /** Host ids holding a source of a standard project; null when every host qualifies. */
+  async function projectHostIds(
+    projectId: string | null,
+    signal?: AbortSignal,
+  ): Promise<Set<string> | null> {
+    if (projectId === null) return null;
+    const project = await bb.sdk.projects.get({ projectId, signal });
+    if (project.kind !== "standard") return null;
+    return new Set(project.sources.map((source) => source.hostId));
   }
-  async function setTodoDone(id: string, done: boolean): Promise<Todo | null> {
-    const todos = await readTodos();
-    const todo = todos.find((candidate) => candidate.id === id);
-    if (todo === undefined) return null;
-    todo.done = done;
-    await writeTodos(todos);
-    return todo;
+
+  async function probe(
+    hostId: string,
+    signal?: AbortSignal,
+  ): Promise<{ resources: HostResources; receivedAt: number } | null> {
+    try {
+      const resources = await host.call("resources", null, {
+        hostId,
+        signal,
+        timeoutMs: PROBE_TIMEOUT_MS,
+      });
+      return { resources, receivedAt: Date.now() };
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      bb.log.warn(`resource probe on ${hostId} failed: ${errorMessage(error)}`);
+      return null;
+    }
   }
-  async function removeTodo(id: string): Promise<boolean> {
-    const todos = await readTodos();
-    const remaining = todos.filter((todo) => todo.id !== id);
-    if (remaining.length === todos.length) return false;
-    await writeTodos(remaining);
-    return true;
+
+  async function evaluate(projectId: string | null, signal?: AbortSignal): Promise<RankResult> {
+    const [hosts, sourceHostIds, preferences] = await Promise.all([
+      bb.sdk.hosts.list({ type: "persistent", signal }),
+      projectHostIds(projectId, signal),
+      readPreferences(),
+    ]);
+    const candidates = await Promise.all(
+      hosts.map(async (entry): Promise<Candidate> => {
+        const machine = {
+          hostId: entry.id,
+          name: entry.name,
+          preference: preferences[entry.id] ?? DEFAULT_PREFERENCE,
+        };
+        if (sourceHostIds !== null && !sourceHostIds.has(entry.id)) {
+          return { ...machine, kind: "unavailable", reason: "no-project-source" };
+        }
+        if (entry.status !== "connected") {
+          return { ...machine, kind: "unavailable", reason: "offline" };
+        }
+        const sample = await probe(entry.id, signal);
+        return sample === null
+          ? { ...machine, kind: "unavailable", reason: "probe-failed" }
+          : { ...machine, kind: "probed", ...sample };
+      }),
+    );
+    return rank(candidates, Date.now());
+  }
+
+  async function persistentHost(hostId: string) {
+    const hosts = await bb.sdk.hosts.list({ type: "persistent" });
+    return hosts.find((entry) => entry.id === hostId) ?? null;
   }
 
   bb.rpc.register(rpcContract, {
-    todos_list: async () => ({ todos: await listTodos() }),
-    todos_add: ({ title }) => addTodo(title),
-    todos_set_done: async ({ id, done }) => {
-      const todo = await setTodoDone(id, done);
-      if (todo === null) throw new Error(`No todo with id ${id}`);
-      return todo;
-    },
-    todos_remove: async ({ id }) => ({ removed: await removeTodo(id) }),
-  });
-
-  // The `bb machine-balance` command: what agents (and you) use from a shell. Parsing
-  // argv is plugin-owned; `commands` is metadata BB renders into help and
-  // the generated plugin-commands skill without running plugin code.
-  const usage = [
-    "Usage:",
-    "  bb machine-balance list [--json]",
-    "  bb machine-balance add <title> [--json]",
-    "  bb machine-balance done <todo-id> [--json]",
-    "  bb machine-balance undo <todo-id> [--json]",
-    "  bb machine-balance remove <todo-id> [--json]",
-  ].join("\n");
-  function formatTodo(todo: Todo): string {
-    return `[${todo.done ? "x" : " "}] ${todo.id}  ${todo.title}`;
-  }
-  bb.cli.register({
-    name: "machine-balance",
-    summary: "Manage the Machine Balance plugin's example todo list",
-    commands: [
-      { name: "list", summary: "List todos", usage: "bb machine-balance list [--json]" },
-      {
-        name: "add",
-        summary: "Add a todo",
-        usage: "bb machine-balance add <title> [--json]",
-      },
-      {
-        name: "done",
-        summary: "Mark a todo done",
-        usage: "bb machine-balance done <todo-id> [--json]",
-      },
-      {
-        name: "undo",
-        summary: "Mark a todo not done",
-        usage: "bb machine-balance undo <todo-id> [--json]",
-      },
-      {
-        name: "remove",
-        summary: "Remove a todo",
-        usage: "bb machine-balance remove <todo-id> [--json]",
-      },
-    ],
-    async run(argv) {
-      const json = argv.includes("--json");
-      const [command, ...args] = argv.filter((arg) => arg !== "--json");
-      const reply = (value: unknown, text: string) => ({
-        exitCode: 0,
-        stdout: json ? JSON.stringify(value) : text,
-      });
-      const notFound = (missingId: string) => ({
-        exitCode: 1,
-        stderr: `No todo with id ${missingId}. Run "bb machine-balance list" to see ids.`,
-      });
-      const todoId = args[0];
-      switch (command) {
-        case undefined:
-        case "help":
-        case "--help":
-          return { exitCode: 0, stdout: usage };
-        case "list": {
-          const todos = await listTodos();
-          return reply(
-            todos,
-            todos.length === 0 ? "No todos." : todos.map(formatTodo).join("\n"),
-          );
-        }
-        case "add": {
-          const title = args.join(" ").trim();
-          if (title === "") break;
-          const todo = await addTodo(title);
-          return reply(todo, `Added ${formatTodo(todo)}`);
-        }
-        case "done":
-        case "undo": {
-          if (todoId === undefined || args.length !== 1) break;
-          const todo = await setTodoDone(todoId, command === "done");
-          if (todo === null) return notFound(todoId);
-          return reply(todo, formatTodo(todo));
-        }
-        case "remove": {
-          if (todoId === undefined || args.length !== 1) break;
-          if (!(await removeTodo(todoId))) return notFound(todoId);
-          return reply({ removed: true, id: todoId }, `Removed ${todoId}`);
-        }
+    evaluate: ({ projectId }, { experimental_signal }) => evaluate(projectId, experimental_signal),
+    async setPreference({ hostId, preference }) {
+      if ((await persistentHost(hostId)) === null) {
+        throw new experimental_PluginRpcRefusal({
+          code: "not_found",
+          message: `No persistent machine with id ${hostId}`,
+        });
       }
-      return { exitCode: 1, stderr: usage };
+      await writePreference(hostId, preference);
+      return { hostId, preference };
     },
   });
 
-  // Cleanup on reload/disable/shutdown; hooks run LIFO. The sanctioned place
-  // to clear timers and close connections.
-  bb.onDispose(() => {
-    bb.log.info("disposed");
-  });
+  // CLI ----------------------------------------------------------------------
 
-  // Long-lived background work: starts after load, gets an AbortSignal on
-  // reload/disable/shutdown, and restarts with backoff if it crashes. Sleeps
-  // must wake on abort — a plain setTimeout sleeps through the stop window
-  // and the plugin reports "degraded (service did not stop)" on reload.
-  // bb.background.service("worker", {
-  //   async start(signal) {
-  //     while (!signal.aborted) {
-  //       await new Promise((resolve) => {
-  //         const timer = setTimeout(resolve, 60_000);
-  //         signal.addEventListener(
-  //           "abort",
-  //           () => { clearTimeout(timer); resolve(undefined); },
-  //           { once: true },
-  //         );
-  //       });
-  //     }
-  //   },
-  // });
+  async function evaluateForCli(projectId: string | undefined, signal?: AbortSignal) {
+    try {
+      return await evaluate(projectId ?? null, signal);
+    } catch (error) {
+      if (projectId === undefined) throw error;
+      throw new PluginCliError(`could not evaluate project ${projectId}: ${errorMessage(error)}`, {
+        code: "project_unavailable",
+        hint: "Check the id with `bb project list`.",
+      });
+    }
+  }
+
+  const truncate = (text: string, width: number) =>
+    text.length <= width ? text : `${text.slice(0, width - 1)}…`;
+
+  function outcome(evaluation: Evaluation): string {
+    return evaluation.kind === "eligible"
+      ? evaluation.score.toFixed(1)
+      : `skipped: ${SKIP_LABEL[evaluation.reason]}`;
+  }
+
+  function statusTable({ chosenHostId, evaluations }: RankResult): string {
+    if (evaluations.length === 0) return "No persistent machines are enrolled.";
+    const rows = evaluations.map((evaluation) => {
+      const sample = evaluation.resources;
+      return [
+        evaluation.hostId === chosenHostId ? "*" : " ",
+        truncate(evaluation.name, NAME_WIDTH),
+        evaluation.hostId,
+        PREFERENCE_LABEL[evaluation.preference],
+        sample === null ? "-" : String(sample.cpuCount),
+        sample === null || sample.cpuUtilization === null ? "-" : percent(sample.cpuUtilization),
+        sample === null || sample.totalMemoryBytes <= 0
+          ? "-"
+          : percent(sample.availableMemoryBytes / sample.totalMemoryBytes),
+        outcome(evaluation),
+      ];
+    });
+    const header = [" ", "MACHINE", "ID", "PREFERENCE", "CORES", "CPU USED", "MEM FREE", "SCORE"];
+    const widths = header.map((title, column) =>
+      Math.max(title.length, ...rows.map((row) => row[column].length)),
+    );
+    const rightAligned = new Set([4, 5, 6]);
+    const line = (cells: string[]) =>
+      cells
+        .map((cell, column) =>
+          rightAligned.has(column) ? cell.padStart(widths[column]) : cell.padEnd(widths[column]),
+        )
+        .join("  ")
+        .trimEnd();
+    const chosen = evaluations.find((evaluation) => evaluation.hostId === chosenHostId);
+    const footer =
+      chosen === undefined
+        ? "No machine qualifies; choose one yourself with --machine."
+        : `* chosen: ${chosen.name} (${chosen.hostId})`;
+    return [line(header), ...rows.map(line), "", footer].join("\n");
+  }
+
+  function noMachineMessage({ evaluations }: RankResult): string {
+    if (evaluations.length === 0) return "no persistent machines are enrolled";
+    const reasons = evaluations
+      .map((evaluation) =>
+        evaluation.kind === "skipped"
+          ? `${truncate(evaluation.name, NAME_WIDTH)}: ${SKIP_LABEL[evaluation.reason]}`
+          : null,
+      )
+      .filter((reason) => reason !== null);
+    return `no machine qualifies: ${reasons.join("; ")}`;
+  }
+
+  const projectOption = {
+    type: "string",
+    aliases: ["project-id"],
+    description:
+      "Rank only machines with a source for this project (proj_…). Omitted: every machine.",
+  } as const;
+  const jsonOption = { type: "boolean", description: "Emit machine-readable JSON" } as const;
+
+  bb.cli.register(
+    defineCli({
+      name: "balance",
+      summary: "Pick the least-loaded connected machine for a new thread",
+      description:
+        "Scores each connected persistent machine as preference weight × cores × idle CPU × free memory, the same rule as T3 Code's load balancing.",
+      commands: {
+        status: cliCommand({
+          summary: "Show every machine's load, preference and score",
+          options: { project: projectOption, json: jsonOption },
+          async run({ options }, ctx) {
+            const result = await evaluateForCli(options.project, ctx.signal);
+            return {
+              exitCode: 0,
+              stdout: options.json ? JSON.stringify(result) : statusTable(result),
+            };
+          },
+        }),
+        pick: cliCommand({
+          summary: "Print the id of the machine a new thread should start on",
+          options: { project: projectOption, json: jsonOption },
+          async run({ options }, ctx) {
+            const result = await evaluateForCli(options.project, ctx.signal);
+            if (result.chosenHostId === null) {
+              throw new PluginCliError(noMachineMessage(result), {
+                code: "no_machine",
+                hint: "Run `bb balance status` for details, or choose a machine yourself.",
+              });
+            }
+            return {
+              exitCode: 0,
+              stdout: options.json
+                ? JSON.stringify({ hostId: result.chosenHostId })
+                : result.chosenHostId,
+            };
+          },
+        }),
+        prefer: cliCommand({
+          summary: "Set how often a machine receives new threads",
+          positionals: [
+            { name: "machine", description: "Machine id (host_…) or exact name", required: true },
+            {
+              name: "preference",
+              description: `One of: ${PREFERENCES.join(", ")}`,
+              required: true,
+            },
+          ],
+          options: { json: jsonOption },
+          async run({ positionals, options }) {
+            const preference = preferenceSchema.safeParse(positionals.preference);
+            if (!preference.success) {
+              throw new PluginCliError(`unknown preference '${positionals.preference}'`, {
+                code: "invalid_preference",
+                hint: `Use one of: ${PREFERENCES.join(", ")}.`,
+              });
+            }
+            const hosts = await bb.sdk.hosts.list({ type: "persistent" });
+            const wanted = normalizeName(positionals.machine);
+            const byId = hosts.find((entry) => entry.id === positionals.machine);
+            const byName = hosts.filter((entry) => normalizeName(entry.name) === wanted);
+            const target = byId ?? (byName.length === 1 ? byName[0] : undefined);
+            if (target === undefined) {
+              throw new PluginCliError(
+                byName.length > 1
+                  ? `${byName.length} machines are named '${positionals.machine}'`
+                  : `no persistent machine matches '${positionals.machine}'`,
+                {
+                  code: "unknown_machine",
+                  hint: `Use an id: ${hosts.map((entry) => `${entry.id} (${entry.name})`).join(", ")}.`,
+                },
+              );
+            }
+            await writePreference(target.id, preference.data);
+            return {
+              exitCode: 0,
+              stdout: options.json
+                ? JSON.stringify({ hostId: target.id, preference: preference.data })
+                : `${target.name} (${target.id}): ${PREFERENCE_LABEL[preference.data]}`,
+            };
+          },
+        }),
+      },
+    }),
+  );
 }

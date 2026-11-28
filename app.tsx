@@ -1,198 +1,270 @@
-// bb-plugin-machine-balance — a BB plugin frontend entry.
-//
-// Compiled by `bb plugin build` into dist/app.js + dist/app.css. React and
-// @get-bb/plugin-sdk/app are provided by the BB app at load time (never bundled),
-// so this file must be loaded by BB, not imported directly.
-//
-// The components under components/ui/ are YOURS: vendored source (shadcn
-// model), edit freely. Add more from the BB registry with
-// `npx shadcn add @bb/<name>` (see components.json) — dropdowns, tables,
-// the full shadcn set, version-matched to this BB install. Run
-// `npm install` once before `bb plugin build`.
-import { useCallback, useEffect, useState } from "react";
-import type { FormEvent, ReactNode } from "react";
-import { definePluginApp, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
-import type { rpcContract, Todo } from "./server";
-import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Icon } from "@/components/ui/icon";
-import { Input } from "@/components/ui/input";
+// Machine Balance frontend: a command that opens a new thread on the
+// least-busy machine, and a settings section with each machine's preference.
+import { useCallback, useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
+import {
+  definePluginApp,
+  useBbNavigate,
+  useComposers,
+  useRealtime,
+  useRpc,
+} from "@get-bb/plugin-sdk/app";
+import {
+  PREFERENCES,
+  PREFERENCE_LABEL,
+  SKIP_LABEL,
+  type Evaluation,
+  type Preference,
+  type RankResult,
+} from "@/lib/balance";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
+import type { PREFERENCES_CHANGED, rpcContract } from "./server";
 
-/** The todo list, kept current by the server's "todos-changed" signal. */
-function useTodos() {
-  const rpc = useRpc<typeof rpcContract>();
-  const [todos, setTodos] = useState<Todo[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const report = useCallback((cause: unknown) => {
-    setError(cause instanceof Error ? cause.message : String(cause));
-  }, []);
-  const refetch = useCallback(() => {
-    rpc.call("todos_list").then((result) => {
-      setTodos(result.todos);
-      setError(null);
-    }, report);
-  }, [rpc, report]);
-  useEffect(() => {
-    refetch();
-  }, [refetch]);
-  // server.ts publishes after every write — from this page, another window,
-  // or `bb machine-balance add` run by an agent — so the list never goes stale.
-  useRealtime("todos-changed", refetch);
-  return { rpc, todos, error, report, refetch };
+const NEW_THREAD_EVENT = "machine-balance:new-thread";
+const CHANGED: typeof PREFERENCES_CHANGED = "preferences-changed";
+const REFRESH_MS = 5_000;
+
+type NewThreadDetail = { projectId: string | null };
+
+const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
+const percent = (value: number) => `${Math.round(value * 100)}%`;
+
+function skipSummary({ evaluations }: RankResult): string {
+  if (evaluations.length === 0) return "No machines are enrolled.";
+  return evaluations
+    .map((evaluation) =>
+      evaluation.kind === "skipped" ? `${evaluation.name}: ${SKIP_LABEL[evaluation.reason]}` : null,
+    )
+    .filter((line) => line !== null)
+    .join(" · ");
 }
 
-function TodoRow({
-  todo,
-  onToggle,
-  onRemove,
+/**
+ * Commands run outside React, so the command dispatches a window event and this
+ * always-mounted overlay owns the RPC call and the navigation.
+ */
+function NewThreadLauncher() {
+  const rpc = useRpc<typeof rpcContract>();
+  const navigate = useBbNavigate();
+  const running = useRef(false);
+  // The route has no project on the root compose screen; its composer does.
+  const composers = useComposers();
+  const composersRef = useRef(composers);
+  composersRef.current = composers;
+
+  useEffect(() => {
+    const onRequest = async (event: Event) => {
+      if (running.current) return;
+      running.current = true;
+      const routeProjectId = (event as CustomEvent<NewThreadDetail>).detail.projectId;
+      const newThreadScope = composersRef.current
+        .map((composer) => composer.scope)
+        .find((scope) => scope.kind === "new-thread");
+      const projectId = routeProjectId ?? newThreadScope?.projectId ?? null;
+      const compose = (hostId?: string) =>
+        navigate.toCompose({ projectId: projectId ?? undefined, hostId, focusPrompt: true });
+      try {
+        const result = await rpc.call("evaluate", { projectId });
+        if (result.chosenHostId === null) {
+          toast("No machine qualifies for balancing", {
+            description: `${skipSummary(result)}. Choose a machine yourself.`,
+          });
+          compose();
+        } else {
+          compose(result.chosenHostId);
+        }
+      } catch (error) {
+        toast.error(`Machine Balance could not check machines: ${errorMessage(error)}`);
+        compose();
+      } finally {
+        running.current = false;
+      }
+    };
+    window.addEventListener(NEW_THREAD_EVENT, onRequest);
+    return () => window.removeEventListener(NEW_THREAD_EVENT, onRequest);
+  }, [rpc, navigate]);
+
+  return null;
+}
+
+function machineDetail(evaluation: Evaluation): string {
+  const sample = evaluation.resources;
+  if (sample === null) return "No reading";
+  const parts = [`${sample.cpuCount} cores`];
+  if (sample.cpuUtilization !== null) parts.push(`CPU ${percent(sample.cpuUtilization)} used`);
+  if (sample.totalMemoryBytes > 0) {
+    parts.push(`${percent(sample.availableMemoryBytes / sample.totalMemoryBytes)} memory free`);
+  }
+  return parts.join(" · ");
+}
+
+function MachineRow({
+  evaluation,
+  chosen,
+  onPreference,
 }: {
-  todo: Todo;
-  onToggle: (done: boolean) => void;
-  onRemove: () => void;
+  evaluation: Evaluation;
+  chosen: boolean;
+  onPreference: (preference: Preference) => void;
 }) {
   return (
-    <li className="flex items-center gap-3 py-2.5 text-sm">
-      <Checkbox
-        checked={todo.done}
-        onCheckedChange={(checked) => onToggle(checked === true)}
-        aria-label={`Mark "${todo.title}" ${todo.done ? "not done" : "done"}`}
-      />
-      <span
-        className={cn(
-          "min-w-0 flex-1 truncate",
-          todo.done && "text-muted-foreground line-through",
-        )}
+    <li className="flex items-center gap-3 px-4 py-3">
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-2">
+          <span className="truncate text-sm font-medium text-foreground">{evaluation.name}</span>
+          {chosen ? (
+            <span className="shrink-0 rounded-full bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary">
+              Chosen now
+            </span>
+          ) : null}
+        </div>
+        <p className="truncate text-xs text-muted-foreground">
+          {machineDetail(evaluation)}
+          {" · "}
+          <span className={cn(evaluation.kind === "skipped" && "text-foreground")}>
+            {evaluation.kind === "eligible"
+              ? `Score ${evaluation.score.toFixed(1)}`
+              : `Skipped: ${SKIP_LABEL[evaluation.reason]}`}
+          </span>
+        </p>
+      </div>
+      <Select
+        value={evaluation.preference}
+        onValueChange={(value) => {
+          const preference = PREFERENCES.find((candidate) => candidate === value);
+          if (preference !== undefined) onPreference(preference);
+        }}
       >
-        {todo.title}
-      </span>
-      <span className="hidden font-mono text-xs text-muted-foreground sm:inline">
-        {todo.id}
-      </span>
-      <Button
-        variant="ghost"
-        size="icon"
-        className="size-7 text-muted-foreground hover:text-foreground"
-        aria-label={`Remove "${todo.title}"`}
-        onClick={onRemove}
-      >
-        <Icon name="Trash2" className="size-4" />
-      </Button>
+        <SelectTrigger className="w-36 shrink-0" aria-label={`${evaluation.name} preference`}>
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent align="end">
+          {PREFERENCES.map((preference) => (
+            <SelectItem key={preference} value={preference}>
+              {PREFERENCE_LABEL[preference]}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
     </li>
   );
 }
 
-/** The dashed box BB's own list pages use for loading and empty states. */
-function EmptyState({ children }: { children: ReactNode }) {
-  return (
-    <div
-      role="status"
-      className="rounded-lg border border-dashed border-border px-4 py-6 text-center text-sm text-muted-foreground"
-    >
-      {children}
-    </div>
-  );
-}
+function BalanceSettings() {
+  const rpc = useRpc<typeof rpcContract>();
+  const [result, setResult] = useState<RankResult | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const latestRequest = useRef(0);
 
-// Tailwind classes compile against the host theme's live CSS variables —
-// derive colors from the theme tokens, never hardcoded grays. The frame
-// (scrolling page, centered column) matches BB's own nav-panel pages.
-function TodosPage() {
-  const { rpc, todos, error, report, refetch } = useTodos();
-  const [title, setTitle] = useState("");
-  const [pending, setPending] = useState(false);
-  const add = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const next = title.trim();
-    if (next === "" || pending) return;
-    setPending(true);
-    try {
-      await rpc.call("todos_add", { title: next });
-      setTitle("");
-      refetch();
-    } catch (cause) {
-      report(cause);
-    } finally {
-      setPending(false);
-    }
+  // Only the newest request may apply, so a poll that started before a
+  // preference change cannot restore the old preference and winner.
+  const refresh = useCallback(() => {
+    const request = ++latestRequest.current;
+    return rpc.call("evaluate", { projectId: null }).then(
+      (next) => {
+        if (request !== latestRequest.current) return;
+        setResult(next);
+        setError(null);
+      },
+      (cause: unknown) => {
+        if (request === latestRequest.current) setError(errorMessage(cause));
+      },
+    );
+  }, [rpc]);
+
+  // The next poll starts only after the current one settles, so a slow probe
+  // is never superseded by the poll that follows it.
+  useEffect(() => {
+    let timer: number | undefined;
+    let stopped = false;
+    const poll = () => {
+      void refresh().finally(() => {
+        if (!stopped) timer = window.setTimeout(poll, REFRESH_MS);
+      });
+    };
+    poll();
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+  }, [refresh]);
+  useRealtime(CHANGED, refresh);
+
+  const setPreference = (hostId: string, preference: Preference) => {
+    setResult((current) =>
+      current === null
+        ? current
+        : {
+            ...current,
+            evaluations: current.evaluations.map((evaluation) =>
+              evaluation.hostId === hostId ? { ...evaluation, preference } : evaluation,
+            ),
+          },
+    );
+    rpc.call("setPreference", { hostId, preference }).then(refresh, (cause: unknown) => {
+      setError(errorMessage(cause));
+      refresh();
+    });
   };
-  const doneCount = todos?.filter((todo) => todo.done).length ?? 0;
+
+  const chosen = result?.evaluations.find((evaluation) => evaluation.hostId === result.chosenHostId);
   return (
-    <div className="h-full min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto box-border w-full max-w-3xl px-4 pb-4 pt-3 md:px-5 md:pt-4">
-        <p className="text-sm text-muted-foreground">
-          Agents keep this list with <code>bb machine-balance</code>; the skill in{" "}
-          <code>skills/example-todos</code> tells them how.
+    <div className="flex flex-col gap-3">
+      <p className="text-sm text-muted-foreground">
+        {result === null
+          ? "Checking machines…"
+          : chosen === undefined
+            ? "No machine qualifies right now; choose a machine yourself."
+            : `A new thread would start on ${chosen.name}.`}{" "}
+        In a project, machines without a source for it are skipped.
+      </p>
+      {error === null ? null : (
+        <p role="alert" className="text-sm text-destructive">
+          {error}
         </p>
-        <form onSubmit={add} className="mt-4 flex items-center gap-2">
-          <Input
-            value={title}
-            onChange={(event) => setTitle(event.target.value)}
-            placeholder="What needs doing?"
-            aria-label="New todo"
-          />
-          <Button type="submit" disabled={pending || title.trim() === ""}>
-            <Icon name="Plus" className="size-4" />
-            Add
-          </Button>
-        </form>
-        {error === null ? null : (
-          <p role="alert" className="mt-3 text-sm text-destructive">
-            {error}
-          </p>
-        )}
-        <div className="mt-4">
-          {todos === null ? (
-            <EmptyState>Loading todos…</EmptyState>
-          ) : todos.length === 0 ? (
-            <EmptyState>
-              Nothing to do. Add one above, or run{" "}
-              <code>bb machine-balance add "Ship it"</code>.
-            </EmptyState>
-          ) : (
-            <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card px-4">
-              {todos.map((todo) => (
-                <TodoRow
-                  key={todo.id}
-                  todo={todo}
-                  onToggle={(done) => {
-                    rpc
-                      .call("todos_set_done", { id: todo.id, done })
-                      .then(refetch, report);
-                  }}
-                  onRemove={() => {
-                    rpc
-                      .call("todos_remove", { id: todo.id })
-                      .then(refetch, report);
-                  }}
-                />
-              ))}
-            </ul>
-          )}
+      )}
+      {result === null || result.evaluations.length === 0 ? (
+        <div
+          role="status"
+          className="rounded-lg border border-dashed border-border px-4 py-6 text-center text-sm text-muted-foreground"
+        >
+          {result === null ? "Loading…" : "No persistent machines are enrolled."}
         </div>
-        {todos !== null && todos.length > 0 ? (
-          <p className="mt-2 text-xs text-muted-foreground">
-            {doneCount} of {todos.length} done
-          </p>
-        ) : null}
-      </div>
+      ) : (
+        <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
+          {result.evaluations.map((evaluation) => (
+            <MachineRow
+              key={evaluation.hostId}
+              evaluation={evaluation}
+              chosen={evaluation.hostId === result.chosenHostId}
+              onPreference={(preference) => setPreference(evaluation.hostId, preference)}
+            />
+          ))}
+        </ul>
+      )}
     </div>
   );
 }
 
-// The default export must be definePluginApp(...); BB interprets it after
-// loading the bundle. navPanel adds a page to the left sidebar; register
-// other UI under app.slots and composer actions, plus-menu rows, banners, or
-// rich-text rules with app.composer.customize(...) (see the bb guide's
-// plugins chapter).
 export default definePluginApp((app) => {
-  app.slots.navPanel({
-    id: "example-todos",
-    title: "Example todos",
-    icon: "ListTodo",
-    // Routed at /plugins/machine-balance/example-todos; the component receives the
-    // remainder as `subPath` for deep links within the page.
-    path: "example-todos",
-    component: TodosPage,
+  app.slots.experimental_appOverlay({ id: "new-thread-launcher", component: NewThreadLauncher });
+  app.slots.settingsSection({
+    id: "machines",
+    title: "Machines",
+    description:
+      "New threads start on the machine with the most free CPU and memory, weighted by each machine's preference.",
+    component: BalanceSettings,
+  });
+  app.commands.register({
+    id: "new-thread",
+    title: "Machine Balance: new thread on least-busy machine",
+    // Mod+Shift+N is bb Desktop's window.new (and Chrome's incognito window).
+    defaultShortcut: { key: "b", mod: true, shift: true },
+    run: ({ projectId }) => {
+      window.dispatchEvent(
+        new CustomEvent<NewThreadDetail>(NEW_THREAD_EVENT, { detail: { projectId } }),
+      );
+    },
   });
 });
